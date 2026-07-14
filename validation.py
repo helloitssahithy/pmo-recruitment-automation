@@ -1,0 +1,146 @@
+"""
+validation.py
+--------------
+All input-validation logic for the PMO Recruitment Automation tool.
+
+Goals:
+- Never let a raw KeyError / IndexError reach the user.
+- Every failure raises a `ValidationError` with a human-readable message
+  that tells the user exactly what went wrong and how to fix it.
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+
+
+class ValidationError(Exception):
+    """Raised for any user-facing validation failure (bad file, missing
+    column, empty sheet, duplicate IDs, etc). app.py catches this and
+    shows a friendly st.error() instead of a traceback.
+    """
+    pass
+
+
+def validate_file_not_empty(df: pd.DataFrame, file_label: str) -> None:
+    """Ensure the uploaded sheet actually has rows.
+
+    Args:
+        df: The dataframe read from the uploaded file.
+        file_label: Human-readable name of the file, used in error text.
+
+    Raises:
+        ValidationError: If the dataframe has zero rows or zero columns.
+    """
+    if df is None:
+        raise ValidationError(f"'{file_label}' could not be read. Please re-upload the file.")
+    if df.shape[1] == 0:
+        raise ValidationError(f"'{file_label}' has no columns. Is this the correct file?")
+    if df.shape[0] == 0:
+        raise ValidationError(
+            f"'{file_label}' is empty (no data rows found). "
+            f"Please upload a file that contains at least one record."
+        )
+
+
+def validate_columns(df: pd.DataFrame, required_cols: list[str], file_label: str) -> None:
+    """Raise a clear, readable error instead of a raw KeyError.
+
+    Args:
+        df: The dataframe to check.
+        required_cols: List of column names that must be present.
+        file_label: Human-readable name of the file, used in error text.
+
+    Raises:
+        ValidationError: If any required column is missing.
+    """
+    missing = [c for c in required_cols if c not in df.columns]
+    if missing:
+        raise ValidationError(
+            f"'{file_label}' is missing required column(s): {missing}.\n\n"
+            f"Columns found in this file: {list(df.columns)}\n\n"
+            f"Check that you uploaded the correct file into this slot, "
+            f"and that column headers were not renamed."
+        )
+
+
+def validate_no_duplicate_ids(df: pd.DataFrame, id_col: str, file_label: str,
+                               raise_on_duplicate: bool = False) -> pd.DataFrame:
+    """Check for duplicate IDs in a key column.
+
+    By default this does NOT raise — it logs a warning and returns the
+    list of duplicate rows so the caller can decide (drop, keep, or warn
+    the user in the UI). Set raise_on_duplicate=True for strict mode.
+
+    Args:
+        df: The dataframe to check.
+        id_col: Name of the ID column to check for duplicates.
+        file_label: Human-readable name of the file, used in error text.
+        raise_on_duplicate: If True, raises instead of just returning dupes.
+
+    Returns:
+        A dataframe containing only the duplicate rows (empty if none).
+
+    Raises:
+        ValidationError: Only if raise_on_duplicate=True and duplicates exist.
+    """
+    if id_col not in df.columns:
+        return pd.DataFrame()
+
+    dupe_mask = df[id_col].duplicated(keep=False) & df[id_col].notna()
+    duplicates = df[dupe_mask]
+
+    if not duplicates.empty and raise_on_duplicate:
+        dupe_ids = sorted(set(duplicates[id_col].astype(str).tolist()))
+        raise ValidationError(
+            f"'{file_label}' contains {len(dupe_ids)} duplicate ID(s) in column "
+            f"'{id_col}': {dupe_ids[:20]}{'...' if len(dupe_ids) > 20 else ''}"
+        )
+
+    return duplicates
+
+
+def validate_uploaded_file(uploaded_file, file_label: str) -> None:
+    """Basic sanity check that something was actually uploaded.
+
+    Args:
+        uploaded_file: The Streamlit UploadedFile object (or None).
+        file_label: Human-readable name of the file, used in error text.
+
+    Raises:
+        ValidationError: If uploaded_file is None.
+    """
+    if uploaded_file is None:
+        raise ValidationError(f"'{file_label}' was not uploaded. Please upload it before continuing.")
+
+
+def safe_read_excel(uploaded_file, file_label: str) -> pd.DataFrame:
+    """Read an uploaded Excel file with friendly error handling.
+
+    Handles: missing file, corrupt/unreadable file, empty file.
+
+    Args:
+        uploaded_file: The Streamlit UploadedFile object.
+        file_label: Human-readable name of the file, used in error text.
+
+    Returns:
+        The parsed dataframe.
+
+    Raises:
+        ValidationError: If the file is missing, unreadable, or empty.
+    """
+    validate_uploaded_file(uploaded_file, file_label)
+
+    if hasattr(uploaded_file, "seek"):
+        uploaded_file.seek(0)
+
+    try:
+        df = pd.read_excel(uploaded_file)
+    except Exception as exc:  # noqa: BLE001 - we deliberately want to catch everything here
+        raise ValidationError(
+            f"'{file_label}' could not be read as an Excel file. "
+            f"Please confirm it is a valid .xlsx file and not corrupted.\n\nDetails: {exc}"
+        ) from exc
+
+    validate_file_not_empty(df, file_label)
+    return df

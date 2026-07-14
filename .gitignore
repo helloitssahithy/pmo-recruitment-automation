@@ -1,0 +1,6 @@
+venv/
+__pycache__/
+*.pyc
+automation.log
+Final_Report.xlsx
+*.xlsx

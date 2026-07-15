@@ -17,17 +17,20 @@ import pandas as pd
 import streamlit as st
 
 from charts import (
+    render_aging_by_lob,
+    render_aging_chart,
     render_download_stats,
+    render_filled_opt_breakdown,
     render_kpi_cards,
     render_positions_by_month,
     render_status_pie,
     render_submission_bar,
 )
-from main import DUMP_STATUS_COL, run_automation
+from main import BASE_STATUS_COL, DUMP_STATUS_COL, run_automation
 from utils import find_column, find_date_column, setup_logger
 from validation import ValidationError
 
-APP_VERSION = "v2.0.0"
+APP_VERSION = "v2.3.0"
 logger = setup_logger()
 
 # ---------------- Page Configuration ----------------
@@ -165,7 +168,8 @@ if page == "🏠 Dashboard":
 
                 for key in (
                     "summary", "new_positions", "closed_positions", "status_changed",
-                    "submission_count", "base_df", "status_lookup", "report_file",
+                    "filled_opt_breakdown", "submission_count", "unmapped_submissions",
+                    "open_aging", "aging_by_lob", "base_df", "status_lookup", "report_file",
                 ):
                     st.session_state[key] = result[key]
 
@@ -240,16 +244,54 @@ if page == "🏠 Dashboard":
         filtered_status_lookup = _apply_filters(status_lookup, date_col, lob_col, status_col, year, month, lob, status)
 
         # -----------------------------
-        # KPI Cards (respect filters where possible)
+        # Aging setup
+        #
+        # Resolve the BeeLine Status column in base_df (exact match first,
+        # keyword fallback second — same tolerant approach main.py uses
+        # for this same fragile, apostrophe-containing header) so we can
+        # scope aging to Open positions only. Aging isn't meaningful for
+        # Filled/Cancelled rows, so mixing them in would understate how
+        # stale the genuinely open pipeline is.
+        # -----------------------------
+        aging_col = find_column(base_df, ["aging"])
+        base_status_col_for_aging = (
+            BASE_STATUS_COL if BASE_STATUS_COL in base_df.columns
+            else find_column(base_df, ["beeline status", "bee line status"])
+        )
+
+        avg_aging_days = None
+        if aging_col:
+            open_for_avg = base_df
+            if base_status_col_for_aging and base_status_col_for_aging in base_df.columns:
+                open_for_avg = base_df[base_df[base_status_col_for_aging] == "Open"]
+            aging_values = pd.to_numeric(open_for_avg[aging_col], errors="coerce").dropna()
+            if not aging_values.empty:
+                avg_aging_days = float(aging_values.mean())
+
+        # -----------------------------
+        # KPI Cards
+        #
+        # All five headline numbers are read straight from summary_df —
+        # the exact same dataframe written to the "Summary" sheet of
+        # Final_Report.xlsx — so the Dashboard and the downloaded report
+        # can never disagree. Avg Aging is computed live from currently
+        # Open positions (also mirrored in summary_df as a reference row,
+        # but shown here as a live-filter-independent card).
         # -----------------------------
         st.markdown("---")
         st.subheader("📊 Dashboard Summary")
         render_kpi_cards(
-            total_positions=len(filtered_status_lookup) if status_col else int(metrics.get("Total Positions", 0)),
+            total_positions=int(metrics.get("Total Positions", 0)),
             new_positions=int(metrics.get("New Positions", 0)),
             closed_positions=int(metrics.get("Closed Positions", 0)),
             status_changed=int(metrics.get("Status Changed", 0)),
             total_submissions=int(metrics.get("Total Submissions", 0)),
+            avg_aging_days=avg_aging_days,
+        )
+        st.caption(
+            "ℹ️ Total/New/Closed/Status Changed/Total Submissions always match the "
+            "'Summary' sheet in the downloaded report exactly. Avg Aging reflects "
+            "currently Open positions and isn't affected by the filters above."
         )
 
         # -----------------------------
@@ -266,7 +308,42 @@ if page == "🏠 Dashboard":
         with c2:
             render_submission_bar(submission_count)
 
+        unmapped_count = int(metrics.get("Unmapped Submissions (no Beeline ID)", 0))
+        if unmapped_count > 0:
+            st.warning(
+                f"⚠️ {unmapped_count} submission(s) in the Submission Tracker have no "
+                f"Beeline ID and are excluded from Submission Count / Total Submissions. "
+                f"See the 'Unmapped Submissions' sheet in the report or the Reports tab."
+            )
+
         render_positions_by_month(filtered_base, date_col)
+
+        # -----------------------------
+        # Aging — Open Positions
+        # -----------------------------
+        st.markdown("---")
+        st.subheader("⏳ Aging — Open Positions")
+        if aging_col:
+            open_filtered_for_aging = filtered_base
+            if base_status_col_for_aging and base_status_col_for_aging in filtered_base.columns:
+                open_filtered_for_aging = filtered_base[filtered_base[base_status_col_for_aging] == "Open"]
+
+            a1, a2 = st.columns(2)
+            with a1:
+                render_aging_chart(open_filtered_for_aging, aging_col)
+            with a2:
+                render_aging_by_lob(st.session_state["aging_by_lob"])
+        else:
+            st.info("No 'Aging' column detected in Base Sheet — aging charts unavailable.")
+
+        # -----------------------------
+        # Filled Positions — OPT Status breakdown
+        # (e.g. how many were "Select", "Onboarded", "TA Team", etc.,
+        # only counted among positions where BeeLine Status == Filled)
+        # -----------------------------
+        st.markdown("---")
+        st.subheader("✅ Filled Positions — How They Were Filled")
+        render_filled_opt_breakdown(st.session_state["filled_opt_breakdown"])
 
         # -----------------------------
         # Download
@@ -311,7 +388,11 @@ elif page == "📄 Reports":
             ("New Positions", "new_positions"),
             ("Closed Positions", "closed_positions"),
             ("Status Changed", "status_changed"),
+            ("Filled OPT Breakdown", "filled_opt_breakdown"),
             ("Submission Count", "submission_count"),
+            ("Unmapped Submissions", "unmapped_submissions"),
+            ("Open Positions Aging", "open_aging"),
+            ("Aging by LOB", "aging_by_lob"),
             ("Updated Base Sheet", "base_df"),
         ]:
             with st.expander(label):

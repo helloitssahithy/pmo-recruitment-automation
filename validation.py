@@ -64,6 +64,49 @@ def validate_columns(df: pd.DataFrame, required_cols: list[str], file_label: str
         )
 
 
+def resolve_column(df: pd.DataFrame, exact_name: str, keywords: list[str], file_label: str) -> str:
+    """Resolve a required column name, tolerating minor header drift.
+
+    Tries an exact match first (the fast path — matches today's file
+    format exactly, zero behavior change). Only if that fails does it
+    fall back to a keyword search (e.g. if next month's export uses a
+    straight apostrophe or different spacing in a header like
+    "BeeLine Status ( Don't touch this)"), so a cosmetic header change
+    doesn't hard-crash the whole pipeline. This function does not log —
+    callers should log a warning if the returned name differs from
+    exact_name, since that means the fallback path was used.
+
+    Args:
+        df: Dataframe to search.
+        exact_name: The exact column name expected (preferred match).
+        keywords: Fallback substrings to search for if exact_name isn't
+            found, in priority order.
+        file_label: Human-readable file name, used in error text.
+
+    Returns:
+        The resolved column name (str).
+
+    Raises:
+        ValidationError: If neither the exact name nor any keyword
+            match is found.
+    """
+    if exact_name in df.columns:
+        return exact_name
+
+    from utils import find_column
+    fallback = find_column(df, keywords)
+    if fallback is not None:
+        return fallback
+
+    raise ValidationError(
+        f"'{file_label}' is missing required column '{exact_name}' "
+        f"(also tried to match it by keywords {keywords}, no luck).\n\n"
+        f"Columns found in this file: {list(df.columns)}\n\n"
+        f"Check that you uploaded the correct file into this slot, "
+        f"and that this column header wasn't accidentally renamed."
+    )
+
+
 def validate_no_duplicate_ids(df: pd.DataFrame, id_col: str, file_label: str,
                                raise_on_duplicate: bool = False) -> pd.DataFrame:
     """Check for duplicate IDs in a key column.

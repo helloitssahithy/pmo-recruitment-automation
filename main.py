@@ -34,6 +34,9 @@ BASE_STATUS_COL = "BeeLine Status ( Don\u2019t touch this)"
 OPT_STATUS_COL = "OPT Status"
 DUMP_ID_COL = "Request ID"
 DUMP_STATUS_COL = "Status"
+POSITIONS_COL = "Positions"
+BILL_RATE_COL = "Vendor Bill Rate"
+DEFAULT_DOLLAR_RATE = 90.0
 
 # -----------------------------------------------------------------------
 # Closed-position business rule (PMO-defined, not a raw file comparison).
@@ -55,6 +58,17 @@ CLOSED_STATUS_RULES = [
     ("Cancelled", "Cancelled"),
 ]
 STILL_OPEN_OPT_STATUSES = {"TA Team"}
+
+# -----------------------------------------------------------------------
+# "Selections" business rule (PMO-defined).
+#
+# A Base Sheet row counts as a Selection only if BeeLine Status is
+# "Filled" AND its OPT Status is one of these — i.e. a candidate was
+# actually selected/onboarded/on hold pending onboarding, as opposed to
+# "Filled" rows where OPT Status is "Closed" (filled by another vendor,
+# not our selection).
+# -----------------------------------------------------------------------
+SELECTION_OPT_STATUSES = {"Hold", "Select", "Onboarded"}
 
 # -----------------------------------------------------------------------
 # OPT Status reference table (PMO-maintained). When a Beeline position is
@@ -124,6 +138,132 @@ def build_filled_opt_breakdown(base_df: pd.DataFrame, status_col: str = BASE_STA
     return breakdown
 
 
+def build_opt_status_breakdown(base_df: pd.DataFrame, status_col: str = BASE_STATUS_COL) -> pd.DataFrame:
+    """Count OPT Status across the ENTIRE Base Sheet (not just Filled rows).
+
+    Unlike build_filled_opt_breakdown() above (which only looks at Filled
+    positions), this counts every row regardless of BeeLine Status — e.g.
+    Cancelled rows show up under "Cancelled", still-open Vendor/TA-Team
+    rows show up under their own category, etc. Every category from
+    OPT_STATUS_LABELS is always included, even at 0, so the sheet always
+    has the full reference list (matches the PMO reference table exactly)
+    instead of only showing whichever categories happen to have data.
+
+    Args:
+        base_df: The cleaned Base Sheet dataframe (must contain
+            OPT_STATUS_COL).
+        status_col: Unused directly here (kept for a consistent function
+            signature alongside build_filled_opt_breakdown), reserved in
+            case a future rule needs to scope this by status too.
+
+    Returns:
+        A dataframe with columns: OPT Status, Description, Count — one
+        row per entry in OPT_STATUS_LABELS, in that reference order.
+        Any OPT Status value present in the data but not in
+        OPT_STATUS_LABELS is appended at the end, labeled "(no
+        description on file)" so nothing is silently dropped.
+    """
+    if OPT_STATUS_COL not in base_df.columns:
+        return pd.DataFrame(columns=[OPT_STATUS_COL, "Description", "Count"])
+
+    actual_counts = base_df[OPT_STATUS_COL].fillna("(blank)").value_counts().to_dict()
+
+    rows = []
+    for opt_status, description in OPT_STATUS_LABELS.items():
+        rows.append({
+            OPT_STATUS_COL: opt_status,
+            "Description": description,
+            "Count": int(actual_counts.pop(opt_status, 0)),
+        })
+
+    # Anything left in actual_counts is a value that showed up in the data
+    # but isn't in the reference table — surface it instead of hiding it.
+    for opt_status, count in actual_counts.items():
+        rows.append({
+            OPT_STATUS_COL: opt_status,
+            "Description": "(no description on file)",
+            "Count": int(count),
+        })
+
+    return pd.DataFrame(rows)
+
+
+def build_positions_summary(base_df: pd.DataFrame, status_col: str = BASE_STATUS_COL) -> pd.DataFrame:
+    """Sum the 'Positions' quantity column grouped by BeeLine Status.
+
+    A single Base Sheet row can represent more than one actual opening
+    (e.g. a row with Positions=3 is really 3 headcount, not 1) — this is
+    a volume view (how many actual positions, not how many rows) grouped
+    by status, with a Grand Total row at the bottom. Never raises: if the
+    Positions column is missing, returns an empty dataframe instead of
+    failing the whole pipeline.
+
+    Args:
+        base_df: The cleaned, submission-count-merged Base Sheet.
+        status_col: Name of the BeeLine Status column, as resolved by
+            resolve_column() in run_automation().
+
+    Returns:
+        A dataframe with columns: BeeLine Status, Sum of Positions — one
+        row per status value (blanks shown as "(blank)"), plus a final
+        "Grand Total" row. Empty if POSITIONS_COL isn't present.
+    """
+    if POSITIONS_COL not in base_df.columns or status_col not in base_df.columns:
+        return pd.DataFrame(columns=["BeeLine Status", "Sum of Positions"])
+
+    working = base_df.copy()
+    working[POSITIONS_COL] = pd.to_numeric(working[POSITIONS_COL], errors="coerce").fillna(0)
+    working[status_col] = working[status_col].fillna("(blank)")
+
+    summary = (
+        working.groupby(status_col)[POSITIONS_COL]
+        .sum()
+        .reset_index()
+        .rename(columns={status_col: "BeeLine Status", POSITIONS_COL: "Sum of Positions"})
+    )
+    summary["Sum of Positions"] = summary["Sum of Positions"].astype(int)
+    summary = summary.sort_values("BeeLine Status").reset_index(drop=True)
+
+    grand_total = pd.DataFrame([{
+        "BeeLine Status": "Grand Total",
+        "Sum of Positions": int(summary["Sum of Positions"].sum()),
+    }])
+    return pd.concat([summary, grand_total], ignore_index=True)
+
+
+def apply_dollar_rate_conversion(base_df: pd.DataFrame, dollar_rate: float) -> pd.DataFrame:
+    """Add a converted bill-rate column: Vendor Bill Rate x dollar_rate.
+
+    Recomputed fresh every time run_automation() runs, using whatever
+    dollar_rate is passed in for that run — so if the Base Sheet later
+    grows to include newly-added positions (e.g. once New Positions get
+    folded into a future Base Sheet upload), this conversion is applied
+    to them too automatically the next time the report is generated. It
+    is never a one-time/cached calculation.
+
+    Args:
+        base_df: The cleaned Base Sheet dataframe.
+        dollar_rate: Conversion multiplier (e.g. 90.0 for INR-per-USD).
+
+    Returns:
+        base_df with an added "Vendor Bill Rate (Converted)" column. If
+        BILL_RATE_COL isn't present, returns base_df unchanged (logs a
+        warning) instead of raising — this feature should never break
+        report generation.
+    """
+    if BILL_RATE_COL not in base_df.columns:
+        logger.warning(
+            f"'{BILL_RATE_COL}' column not found in Base Sheet — skipping dollar-rate "
+            f"conversion. Available columns were checked; no bill-rate column to convert."
+        )
+        return base_df
+
+    base_df = base_df.copy()
+    numeric_rate = pd.to_numeric(base_df[BILL_RATE_COL], errors="coerce")
+    base_df["Vendor Bill Rate (Converted)"] = (numeric_rate * dollar_rate).round(2)
+    return base_df
+
+
 def build_aging_report(base_df: pd.DataFrame, status_col: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Build the two Aging report sheets, scoped to currently Open positions.
 
@@ -186,20 +326,25 @@ def build_aging_report(base_df: pd.DataFrame, status_col: str) -> Tuple[pd.DataF
     return open_aging_df, aging_by_lob_df
 
 
-def run_automation(base_file, dump_file, submission_file) -> Dict[str, Any]:
+def run_automation(base_file, dump_file, submission_file, dollar_rate: float = DEFAULT_DOLLAR_RATE) -> Dict[str, Any]:
     """Run the full reconciliation pipeline and generate Final_Report.xlsx.
 
     Args:
         base_file: Uploaded Base Sheet (Streamlit UploadedFile).
         dump_file: Uploaded Latest Beeline Export (Streamlit UploadedFile).
         submission_file: Uploaded Submission Tracker (Streamlit UploadedFile).
+        dollar_rate: Conversion multiplier applied to the Vendor Bill Rate
+            column to produce "Vendor Bill Rate (Converted)" in the
+            Updated Base Sheet. Defaults to 90.0. Recomputed fresh on
+            every call — never cached — so it always reflects whatever
+            rate is passed in for this run.
 
     Returns:
         A dict with the computed dataframes and the path to the generated
         report file. Keys: summary, new_positions, closed_positions,
-        status_changed, filled_opt_breakdown, submission_count,
-        unmapped_submissions, open_aging, aging_by_lob, base_df,
-        status_lookup, report_file.
+        status_changed, filled_opt_breakdown, opt_status_breakdown,
+        positions_summary, submission_count, unmapped_submissions,
+        open_aging, aging_by_lob, base_df, status_lookup, report_file.
 
     Raises:
         validation.ValidationError: If any file is missing, empty,
@@ -369,6 +514,22 @@ def run_automation(base_file, dump_file, submission_file) -> Dict[str, Any]:
         filled_opt_breakdown = build_filled_opt_breakdown(base_df, base_status_col)
 
         # -----------------------------
+        # OPT Status Breakdown (ALL rows, full reference list)
+        # -----------------------------
+        opt_status_breakdown = build_opt_status_breakdown(base_df, base_status_col)
+
+        # -----------------------------
+        # Positions Summary (Sum of Positions by BeeLine Status)
+        # -----------------------------
+        positions_summary = build_positions_summary(base_df, base_status_col)
+
+        # -----------------------------
+        # Dollar Rate conversion (Vendor Bill Rate x dollar_rate)
+        # -----------------------------
+        base_df = apply_dollar_rate_conversion(base_df, dollar_rate)
+        logger.info(f"Applied dollar rate conversion | rate={dollar_rate}")
+
+        # -----------------------------
         # Aging (Open positions only)
         # -----------------------------
         open_aging_df, aging_by_lob_df = build_aging_report(base_df, base_status_col)
@@ -376,11 +537,28 @@ def run_automation(base_file, dump_file, submission_file) -> Dict[str, Any]:
         # -----------------------------
         # Summary
         # -----------------------------
-        # Total Positions = still-open Base Sheet rows + brand-new dump rows.
-        # (NOT len(dump_df) — that over/undercounts whenever Base and Dump
-        # IDs don't fully overlap, which is common when the two files come
-        # from different exports.)
-        total_positions = len(open_base_positions) + len(new_positions)
+        # Closed Positions (metric) = SUM of the "Positions" quantity
+        # column across the closed_positions rows — NOT a row count.
+        # A single closed row can represent more than one actual
+        # headcount (e.g. Positions=3), so the row count (13) understates
+        # the real closed headcount (16).
+        closed_positions_count = int(
+            pd.to_numeric(closed_positions.get(POSITIONS_COL), errors="coerce").fillna(0).sum()
+        ) if POSITIONS_COL in closed_positions.columns else len(closed_positions)
+
+        # New Positions (metric) = brand-new dump rows (row count, dump
+        # doesn't carry a reliable Positions/Qty quantity for this) PLUS
+        # the sum of "Positions" across still-open Base Sheet rows — i.e.
+        # everything currently open or newly added, by headcount.
+        open_base_positions_sum = int(
+            pd.to_numeric(open_base_positions.get(POSITIONS_COL), errors="coerce").fillna(0).sum()
+        ) if POSITIONS_COL in open_base_positions.columns else len(open_base_positions)
+        new_positions_count = len(new_positions) + open_base_positions_sum
+
+        # Total Positions = New(metric) + Closed(metric) — the full
+        # lifecycle volume touched this cycle (currently open/new, plus
+        # what got closed), by actual headcount rather than row count.
+        total_positions = new_positions_count + closed_positions_count
 
         # Total Submissions = submissions actually matched to a known
         # Beeline ID in the Base Sheet (base_df["Submission Count"].sum()),
@@ -389,6 +567,16 @@ def run_automation(base_file, dump_file, submission_file) -> Dict[str, Any]:
         # attributable submission for this reporting cycle.
         total_submissions = int(base_df["Submission Count"].sum())
 
+        # Selections = Filled positions where OPT Status shows an actual
+        # PMO selection outcome (Hold / Select / Onboarded) — as opposed
+        # to "Filled" rows where OPT Status is "Closed" (filled by
+        # another vendor, not something PMO selected).
+        selections_mask = (
+            (base_df[base_status_col] == "Filled")
+            & (base_df[OPT_STATUS_COL].isin(SELECTION_OPT_STATUSES))
+        )
+        selections_count = int(selections_mask.sum())
+
         summary_df = pd.DataFrame({
             "Metric": [
                 "Total Positions",
@@ -396,15 +584,17 @@ def run_automation(base_file, dump_file, submission_file) -> Dict[str, Any]:
                 "Closed Positions",
                 "Status Changed",
                 "Total Submissions",
+                "Selections",
                 "Unmapped Submissions (no Beeline ID)",
                 "Avg Aging - Open Positions (days)",
             ],
             "Count": [
                 total_positions,
-                len(new_positions),
-                len(closed_positions),
+                new_positions_count,
+                closed_positions_count,
                 len(status_changed_df),
                 total_submissions,
+                selections_count,
                 len(unmapped_submissions),
                 round(float(pd.to_numeric(open_aging_df.get("Aging"), errors="coerce").mean()), 1)
                 if not open_aging_df.empty and "Aging" in open_aging_df.columns
@@ -423,6 +613,8 @@ def run_automation(base_file, dump_file, submission_file) -> Dict[str, Any]:
                 "Closed Positions": closed_positions,
                 "Status Changed": status_changed_df,
                 "Filled OPT Breakdown": filled_opt_breakdown,
+                "OPT Status Breakdown": opt_status_breakdown,
+                "Positions Summary": positions_summary,
                 "Submission Count": submission_count,
                 "Unmapped Submissions": unmapped_submissions,
                 "Open Positions Aging": open_aging_df,
@@ -439,6 +631,8 @@ def run_automation(base_file, dump_file, submission_file) -> Dict[str, Any]:
             "closed_positions": closed_positions,
             "status_changed": status_changed_df,
             "filled_opt_breakdown": filled_opt_breakdown,
+            "opt_status_breakdown": opt_status_breakdown,
+            "positions_summary": positions_summary,
             "submission_count": submission_count,
             "unmapped_submissions": unmapped_submissions,
             "open_aging": open_aging_df,

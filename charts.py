@@ -26,6 +26,7 @@ def render_kpi_cards(
     closed_positions: int,
     status_changed: int,
     total_submissions: int,
+    selections: int = 0,
     avg_aging_days: Optional[float] = None,
 ) -> None:
     """Render the top-row KPI metric cards with icons.
@@ -36,29 +37,32 @@ def render_kpi_cards(
         closed_positions: Count of closed positions.
         status_changed: Count of positions whose status changed.
         total_submissions: Total submission records.
+        selections: Count of Filled positions whose OPT Status is Hold,
+            Select, or Onboarded (an actual PMO selection, as opposed to
+            a Filled position closed by another vendor). Defaults to 0
+            so existing callers that don't pass it keep working.
         avg_aging_days: Average "days open" across currently Open Base
             Sheet positions. Pass None (default) if no Aging column was
-            detected — the card is simply omitted and the layout falls
-            back to 5 columns instead of 6, so this stays backward
-            compatible with any existing callers.
+            detected — the card is simply omitted, so this stays
+            backward compatible with any existing callers.
     """
-    if avg_aging_days is not None:
-        col1, col2, col3, col4, col5, col6 = st.columns(6)
-    else:
-        col1, col2, col3, col4, col5 = st.columns(5)
+    num_cols = 7 if avg_aging_days is not None else 6
+    cols = st.columns(num_cols)
 
-    with col1:
+    with cols[0]:
         st.metric("📋 Total Positions", total_positions)
-    with col2:
+    with cols[1]:
         st.metric("🆕 New Positions", new_positions)
-    with col3:
+    with cols[2]:
         st.metric("❌ Closed Positions", closed_positions)
-    with col4:
+    with cols[3]:
         st.metric("🔄 Status Changed", status_changed)
-    with col5:
+    with cols[4]:
         st.metric("👥 Total Submissions", total_submissions)
+    with cols[5]:
+        st.metric("✅ Selections", selections)
     if avg_aging_days is not None:
-        with col6:
+        with cols[6]:
             st.metric("📅 Avg Aging (Open)", f"{avg_aging_days:.0f} days")
 
 

@@ -26,7 +26,7 @@ from charts import (
     render_status_pie,
     render_submission_bar,
 )
-from main import BASE_STATUS_COL, DUMP_STATUS_COL, run_automation
+from main import BASE_STATUS_COL, DEFAULT_DOLLAR_RATE, DUMP_STATUS_COL, run_automation
 from utils import find_column, find_date_column, setup_logger
 from validation import ValidationError
 
@@ -144,6 +144,22 @@ if page == "🏠 Dashboard":
             base_file.seek(0)
 
     st.markdown("---")
+    st.subheader("💱 Comparison Filters")
+    rate_col, _ = st.columns([1, 3])
+    with rate_col:
+        dollar_rate = st.number_input(
+            "Dollar Rate",
+            min_value=0.0,
+            value=DEFAULT_DOLLAR_RATE,
+            step=1.0,
+            format="%.2f",
+            help="Vendor Bill Rate in the Updated Base Sheet is multiplied by this rate "
+                 "to produce a 'Vendor Bill Rate (Converted)' column. Recalculated every "
+                 "time you generate a report, so if new positions are added later, the "
+                 "same conversion is applied to them too.",
+        )
+
+    st.markdown("---")
 
     if st.button("🚀 Generate Report", use_container_width=True, type="primary"):
 
@@ -159,7 +175,7 @@ if page == "🏠 Dashboard":
                 time.sleep(0.15)
 
                 progress.progress(65, text="Comparing Base vs Beeline Dump...")
-                result = run_automation(base_file, dump_file, submission_file)
+                result = run_automation(base_file, dump_file, submission_file, dollar_rate=dollar_rate)
 
                 progress.progress(90, text="Formatting Final_Report.xlsx...")
                 time.sleep(0.15)
@@ -168,7 +184,8 @@ if page == "🏠 Dashboard":
 
                 for key in (
                     "summary", "new_positions", "closed_positions", "status_changed",
-                    "filled_opt_breakdown", "submission_count", "unmapped_submissions",
+                    "filled_opt_breakdown", "opt_status_breakdown", "positions_summary",
+                    "submission_count", "unmapped_submissions",
                     "open_aging", "aging_by_lob", "base_df", "status_lookup", "report_file",
                 ):
                     st.session_state[key] = result[key]
@@ -219,7 +236,15 @@ if page == "🏠 Dashboard":
             if date_col:
                 parsed_years = pd.to_datetime(base_df[date_col], errors="coerce").dt.year.dropna().unique()
                 years += sorted({int(y) for y in parsed_years}, reverse=True)
-            year = st.selectbox("Year", years, disabled=(date_col is None))
+            year = st.selectbox("Comparison Year", years, disabled=(date_col is None))
+            filter_by_year = st.checkbox(
+                "Filter comparison rows by Date year",
+                value=True,
+                disabled=(date_col is None),
+                help="Uncheck to ignore the Comparison Year above and show all years.",
+            )
+            if not filter_by_year:
+                year = "All"
         with f2:
             months = ["All"] + list(range(1, 13))
             month = st.selectbox("Month", months, disabled=(date_col is None),
@@ -286,11 +311,12 @@ if page == "🏠 Dashboard":
             closed_positions=int(metrics.get("Closed Positions", 0)),
             status_changed=int(metrics.get("Status Changed", 0)),
             total_submissions=int(metrics.get("Total Submissions", 0)),
+            selections=int(metrics.get("Selections", 0)),
             avg_aging_days=avg_aging_days,
         )
         st.caption(
-            "ℹ️ Total/New/Closed/Status Changed/Total Submissions always match the "
-            "'Summary' sheet in the downloaded report exactly. Avg Aging reflects "
+            "ℹ️ Total/New/Closed/Status Changed/Total Submissions/Selections always match "
+            "the 'Summary' sheet in the downloaded report exactly. Avg Aging reflects "
             "currently Open positions and isn't affected by the filters above."
         )
 
@@ -346,6 +372,20 @@ if page == "🏠 Dashboard":
         render_filled_opt_breakdown(st.session_state["filled_opt_breakdown"])
 
         # -----------------------------
+        # OPT Status Breakdown (full reference table, all rows)
+        # -----------------------------
+        st.markdown("---")
+        st.subheader("📋 OPT Status Breakdown (All Positions)")
+        st.dataframe(st.session_state["opt_status_breakdown"], use_container_width=True, hide_index=True)
+
+        # -----------------------------
+        # Positions Summary (Sum of Positions by BeeLine Status)
+        # -----------------------------
+        st.markdown("---")
+        st.subheader("🧮 Positions Summary (Sum of Positions by Status)")
+        st.dataframe(st.session_state["positions_summary"], use_container_width=True, hide_index=True)
+
+        # -----------------------------
         # Download
         # -----------------------------
         st.markdown("---")
@@ -389,6 +429,8 @@ elif page == "📄 Reports":
             ("Closed Positions", "closed_positions"),
             ("Status Changed", "status_changed"),
             ("Filled OPT Breakdown", "filled_opt_breakdown"),
+            ("OPT Status Breakdown", "opt_status_breakdown"),
+            ("Positions Summary", "positions_summary"),
             ("Submission Count", "submission_count"),
             ("Unmapped Submissions", "unmapped_submissions"),
             ("Open Positions Aging", "open_aging"),

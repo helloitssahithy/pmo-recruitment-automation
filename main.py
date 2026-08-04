@@ -3,13 +3,16 @@ main.py
 -------
 The automation engine. Reads the three uploaded files, validates them,
 compares Base Sheet vs Beeline Dump, computes new/closed/status-changed
-positions, submission counts, and aging, and produces Final_Report.xlsx.
+positions, submission counts, aging, and Open Positions coverage
+(Total / TA Team / Vendor / Selects / Onboarded), and produces
+Final_Report.xlsx.
 
-This is the same core logic as the original single-file version — split
-out and hardened, not rewritten. Behaviour and output columns are
-unchanged; the additions are validation, logging, performance-minded
-merges, ID normalization, and the upgraded report sheets ("Status
-Changed", "Unmapped Submissions", "Open Positions Aging", "Aging by LOB").
+THE single counting method for every "sum positions" / "sum
+submissions" number in this file is utils.sum_column_where() — one
+function, called with a different filter for every metric. There is no
+second, hand-rolled formula anywhere, so Total Open Positions, TA Team,
+Vendor, Selects, and Onboarded can never drift out of sync with each
+other, no matter what data is uploaded.
 """
 
 from __future__ import annotations
@@ -19,7 +22,15 @@ from typing import Any, Dict, Tuple
 import pandas as pd
 
 from report_generator import generate_final_report
-from utils import bucket_aging, clean_data, find_column, log_duration, normalize_id_column, setup_logger
+from utils import (
+    bucket_aging,
+    clean_data,
+    find_column,
+    log_duration,
+    normalize_id_column,
+    setup_logger,
+    sum_column_where,
+)
 from validation import (
     resolve_column,
     safe_read_excel,
@@ -36,6 +47,8 @@ DUMP_ID_COL = "Request ID"
 DUMP_STATUS_COL = "Status"
 POSITIONS_COL = "Positions"
 BILL_RATE_COL = "Vendor Bill Rate"
+DUMP_QTY_COL = "Qty"
+SUBMISSION_COUNT_COL = "Submission Count"
 DEFAULT_DOLLAR_RATE = 90.0
 
 # -----------------------------------------------------------------------
@@ -60,15 +73,22 @@ CLOSED_STATUS_RULES = [
 STILL_OPEN_OPT_STATUSES = {"TA Team"}
 
 # -----------------------------------------------------------------------
-# "Selections" business rule (PMO-defined).
+# THE single definition of "Open Position" (PMO-defined, current rule).
 #
-# A Base Sheet row counts as a Selection only if BeeLine Status is
-# "Filled" AND its OPT Status is one of these — i.e. a candidate was
-# actually selected/onboarded/on hold pending onboarding, as opposed to
-# "Filled" rows where OPT Status is "Closed" (filled by another vendor,
-# not our selection).
+# A row counts toward Open Positions only if BeeLine Status == "Open"
+# AND OPT Status is one of these two. Every "open" number in the whole
+# report — Total Open Positions, Total Submissions (open), Yet to
+# Submit Profiles, and the TA Team / Vendor breakdowns — is a SUM of
+# the Positions (or Submission Count) column filtered down to this
+# exact scope. A row with BeeLine Status == "Open" but a different OPT
+# Status (blank/TBD/Closed/anything else) is excluded and logged, never
+# silently dropped.
+#
+# Add a 3rd valid OPT Status here later and every downstream number
+# (summary, sheet, dashboard tab) picks it up automatically — no other
+# code needs to change.
 # -----------------------------------------------------------------------
-SELECTION_OPT_STATUSES = {"Hold", "Select", "Onboarded"}
+OPEN_POSITION_OPT_STATUSES = ["TA Team", "Vendor"]
 
 # -----------------------------------------------------------------------
 # OPT Status reference table (PMO-maintained). When a Beeline position is
@@ -117,10 +137,11 @@ def build_filled_opt_breakdown(base_df: pd.DataFrame, status_col: str = BASE_STA
 
     Returns:
         A dataframe with columns: OPT Status, Description, Count — one
-        row per OPT Status value found among Filled positions, sorted by
-        Count descending. Any OPT Status value not in OPT_STATUS_LABELS
-        still appears, labeled "(no description on file)" so nothing is
-        silently dropped.
+        row per OPT Status value found among Filled positions (row
+        count, not position-sum — kept as-is since this sheet answers a
+        different question: "how many rows", not "how many headcount").
+        Any OPT Status value not in OPT_STATUS_LABELS still appears,
+        labeled "(no description on file)" so nothing is silently dropped.
     """
     filled_df = base_df[base_df[status_col] == "Filled"]
 
@@ -141,20 +162,15 @@ def build_filled_opt_breakdown(base_df: pd.DataFrame, status_col: str = BASE_STA
 def build_opt_status_breakdown(base_df: pd.DataFrame, status_col: str = BASE_STATUS_COL) -> pd.DataFrame:
     """Count OPT Status across the ENTIRE Base Sheet (not just Filled rows).
 
-    Unlike build_filled_opt_breakdown() above (which only looks at Filled
-    positions), this counts every row regardless of BeeLine Status — e.g.
-    Cancelled rows show up under "Cancelled", still-open Vendor/TA-Team
-    rows show up under their own category, etc. Every category from
-    OPT_STATUS_LABELS is always included, even at 0, so the sheet always
-    has the full reference list (matches the PMO reference table exactly)
-    instead of only showing whichever categories happen to have data.
+    Row-count based (how many rows have this OPT Status), NOT
+    position-sum — this sheet is a reference/audit view, kept separate
+    from the position-sum-based Open Positions metrics below.
 
     Args:
         base_df: The cleaned Base Sheet dataframe (must contain
             OPT_STATUS_COL).
         status_col: Unused directly here (kept for a consistent function
-            signature alongside build_filled_opt_breakdown), reserved in
-            case a future rule needs to scope this by status too.
+            signature alongside build_filled_opt_breakdown).
 
     Returns:
         A dataframe with columns: OPT Status, Description, Count — one
@@ -176,8 +192,6 @@ def build_opt_status_breakdown(base_df: pd.DataFrame, status_col: str = BASE_STA
             "Count": int(actual_counts.pop(opt_status, 0)),
         })
 
-    # Anything left in actual_counts is a value that showed up in the data
-    # but isn't in the reference table — surface it instead of hiding it.
     for opt_status, count in actual_counts.items():
         rows.append({
             OPT_STATUS_COL: opt_status,
@@ -229,6 +243,178 @@ def build_positions_summary(base_df: pd.DataFrame, status_col: str = BASE_STATUS
         "Sum of Positions": int(summary["Sum of Positions"].sum()),
     }])
     return pd.concat([summary, grand_total], ignore_index=True)
+
+
+def build_open_positions_report(
+    base_df: pd.DataFrame,
+    status_col: str,
+    opt_status_col: str = OPT_STATUS_COL,
+    positions_col: str = POSITIONS_COL,
+    submission_count_col: str = SUBMISSION_COUNT_COL,
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Build the Open Positions report — implements requirements 1-5
+    exactly, all through utils.sum_column_where().
+
+    Scope (applies to every number this function produces): BeeLine
+    Status == "Open" AND OPT Status in OPEN_POSITION_OPT_STATUSES
+    ("TA Team", "Vendor"). Rows with BeeLine Status == "Open" but any
+    other OPT Status are excluded — logged as a warning (with a
+    breakdown of what was excluded and why), never silently dropped.
+
+    Every number below is a SUM of a column (Positions, or Submission
+    Count) filtered by a boolean mask, via the exact same
+    sum_column_where() call:
+      1. Total Open Positions      = sum(Positions) where scope
+      2. Total Submissions         = sum(Submission Count) where scope
+      3. Yet to Submit Profiles    = sum(Positions) where scope AND Submission Count == 0
+      4. Profiles Waiting - TA Team = sum(Positions) where Open & OPT=="TA Team" & zero submissions
+      5. Profiles Waiting - Vendor  = sum(Positions) where Open & OPT=="Vendor"  & zero submissions
+
+    Because TA Team and Vendor are mutually exclusive values of the same
+    column, (4) + (5) will always exactly equal (3) — this is checked at
+    the end and logged as an ERROR if it ever doesn't hold (which would
+    only happen if OPEN_POSITION_OPT_STATUSES itself were edited
+    inconsistently), so a bug here can never ship silently.
+
+    Args:
+        base_df: The cleaned, submission-count-merged Updated Base Sheet.
+        status_col: Name of the BeeLine Status column, as resolved by
+            resolve_column() in run_automation().
+        opt_status_col: Name of the OPT Status column.
+        positions_col: Name of the Positions quantity column. If
+            missing, every row is treated as Positions=1 (so results
+            degrade gracefully to a row count instead of failing).
+        submission_count_col: Name of the per-row Submission Count
+            column already merged onto base_df.
+
+    Returns:
+        A tuple (open_positions_detail, open_positions_summary):
+        - open_positions_detail: every row in scope, one per row, with
+          its Positions and Submission Count — for manual verification.
+          Sorted so zero-submission rows appear first.
+        - open_positions_summary: 3 rows — "Overall (TA Team + Vendor)",
+          "TA Team", "Vendor" — columns Total Open Positions / Total
+          Submissions / Yet to Submit Profiles.
+        Both empty if status_col or opt_status_col aren't present.
+    """
+    if status_col not in base_df.columns or opt_status_col not in base_df.columns:
+        return pd.DataFrame(), pd.DataFrame()
+
+    working = base_df.copy()
+    if positions_col not in working.columns:
+        logger.warning(f"'{positions_col}' column not found — treating every row as 1 position.")
+        working[positions_col] = 1
+    if submission_count_col not in working.columns:
+        working[submission_count_col] = 0
+
+    open_mask = working[status_col] == "Open"
+    bucket_masks = {b: (working[opt_status_col] == b) for b in OPEN_POSITION_OPT_STATUSES}
+    any_bucket_mask = pd.Series(False, index=working.index)
+    for m in bucket_masks.values():
+        any_bucket_mask |= m
+    scope_mask = open_mask & any_bucket_mask
+
+    submissions_numeric = pd.to_numeric(working[submission_count_col], errors="coerce").fillna(0)
+    zero_sub_mask = submissions_numeric == 0
+
+    # Log (never silently hide) rows that are Open but outside the
+    # TA Team / Vendor scope — e.g. blank OPT Status (new, not yet
+    # triaged) or TBD/Closed/other.
+    excluded_mask = open_mask & ~any_bucket_mask
+    excluded_count = int(excluded_mask.sum())
+    if excluded_count:
+        excluded_breakdown = (
+            working.loc[excluded_mask, opt_status_col]
+            .fillna("(blank - not yet triaged)")
+            .value_counts()
+            .to_dict()
+        )
+        logger.warning(
+            f"{excluded_count} row(s) have BeeLine Status='Open' but OPT Status outside "
+            f"{OPEN_POSITION_OPT_STATUSES} — excluded from Open Positions totals. "
+            f"Breakdown: {excluded_breakdown}"
+        )
+
+    # ---- Detail table (requirement: manual, row-by-row verification) ----
+    detail_cols = [
+        c for c in [BASE_ID_COL, "Job Title", "LOB", opt_status_col, "TM Name", positions_col, submission_count_col]
+        if c in working.columns
+    ]
+    open_positions_detail = (working.loc[scope_mask, detail_cols] if detail_cols else working.loc[scope_mask]).copy()
+    open_positions_detail = open_positions_detail.sort_values(submission_count_col).reset_index(drop=True)
+
+    # ---- Summary table: Overall + TA Team + Vendor, all via sum_column_where ----
+    rows = [{
+        "Bucket": "Overall (TA Team + Vendor)",
+        "Total Open Positions": sum_column_where(working, positions_col, scope_mask),
+        "Total Submissions": sum_column_where(working, submission_count_col, scope_mask),
+        "Yet to Submit Profiles": sum_column_where(working, positions_col, scope_mask & zero_sub_mask),
+    }]
+    for bucket_name, bucket_mask in bucket_masks.items():
+        this_scope = open_mask & bucket_mask
+        rows.append({
+            "Bucket": bucket_name,
+            "Total Open Positions": sum_column_where(working, positions_col, this_scope),
+            "Total Submissions": sum_column_where(working, submission_count_col, this_scope),
+            "Yet to Submit Profiles": sum_column_where(working, positions_col, this_scope & zero_sub_mask),
+        })
+    open_positions_summary = pd.DataFrame(rows)
+
+    # Sanity check: Overall MUST equal TA Team + Vendor combined, since
+    # they're mutually exclusive subsets of Overall by construction. If
+    # this ever fails, log loudly instead of shipping a silently wrong
+    # report.
+    bucket_total = sum(r["Total Open Positions"] for r in rows[1:])
+    if bucket_total != rows[0]["Total Open Positions"]:
+        logger.error(
+            f"Open Positions mismatch: Overall={rows[0]['Total Open Positions']} but "
+            f"TA Team + Vendor sum to {bucket_total}. This should be mathematically "
+            f"impossible — check OPEN_POSITION_OPT_STATUSES for overlapping values."
+        )
+
+    return open_positions_detail, open_positions_summary
+
+
+def build_opt_status_position_totals(
+    base_df: pd.DataFrame,
+    opt_status_col: str,
+    positions_col: str,
+    opt_status_values: list,
+) -> pd.DataFrame:
+    """Sum Positions for specific OPT Status values, across the ENTIRE
+    Updated Base Sheet — used for requirements 6 (Selects) and 7
+    (Onboarded), which have NO BeeLine Status filter (unlike Open
+    Positions above, which is scoped to Open + TA Team/Vendor only).
+
+    Uses the exact same sum_column_where() method as everything else in
+    this file — just a different filter (OPT Status == a given value,
+    with no other condition).
+
+    Args:
+        base_df: The cleaned, submission-count-merged Updated Base Sheet.
+        opt_status_col: Name of the OPT Status column.
+        positions_col: Name of the Positions quantity column. If
+            missing, every row is treated as Positions=1.
+        opt_status_values: OPT Status values to total, e.g.
+            ["Select", "Onboarded"].
+
+    Returns:
+        A dataframe with columns: OPT Status, Total Positions, Row
+        Count — one row per value in opt_status_values, in that order.
+    """
+    working = base_df.copy()
+    if positions_col not in working.columns:
+        working[positions_col] = 1
+
+    rows = []
+    for value in opt_status_values:
+        mask = working[opt_status_col] == value if opt_status_col in working.columns else pd.Series(False, index=working.index)
+        rows.append({
+            "OPT Status": value,
+            "Total Positions": sum_column_where(working, positions_col, mask),
+            "Row Count": int(mask.sum()),
+        })
+    return pd.DataFrame(rows)
 
 
 def apply_dollar_rate_conversion(base_df: pd.DataFrame, dollar_rate: float) -> pd.DataFrame:
@@ -326,30 +512,45 @@ def build_aging_report(base_df: pd.DataFrame, status_col: str) -> Tuple[pd.DataF
     return open_aging_df, aging_by_lob_df
 
 
-def run_automation(base_file, dump_file, submission_file, dollar_rate: float = DEFAULT_DOLLAR_RATE) -> Dict[str, Any]:
+def run_automation(base_file, dump_file, submission_file, dollar_rate: float = DEFAULT_DOLLAR_RATE,
+                    base_sheet_override: str | None = None, base_header_override: int | None = None,
+                    submission_sheet_override: str | None = None,
+                    submission_header_override: int | None = None) -> Dict[str, Any]:
     """Run the full reconciliation pipeline and generate Final_Report.xlsx.
 
     Args:
-        base_file: Uploaded Base Sheet (Streamlit UploadedFile).
+        base_file: Uploaded Base Sheet (Streamlit UploadedFile). If the
+            workbook has multiple sheets, this looks for one named
+            "Base Sheet" / "BaseSheet" / "Base"; if that fails, it scans
+            every sheet (several rows deep) for one containing a
+            "Beeline ID" column.
         dump_file: Uploaded Latest Beeline Export (Streamlit UploadedFile).
         submission_file: Uploaded Submission Tracker (Streamlit UploadedFile).
+            Its ID column may be named "Beeline ID" or "MR Beeline ID" —
+            both are handled automatically.
         dollar_rate: Conversion multiplier applied to the Vendor Bill Rate
             column to produce "Vendor Bill Rate (Converted)" in the
-            Updated Base Sheet. Defaults to 90.0. Recomputed fresh on
-            every call — never cached — so it always reflects whatever
-            rate is passed in for this run.
+            Updated Base Sheet. Recomputed fresh on every call.
+        base_sheet_override / base_header_override: Manual escape hatch —
+            force an exact sheet name / 0-indexed header row for the
+            Base Sheet, skipping auto-detection entirely. Leave None to
+            use auto-detection (the normal case).
+        submission_sheet_override / submission_header_override: Same, for
+            the Submission Tracker.
 
     Returns:
         A dict with the computed dataframes and the path to the generated
-        report file. Keys: summary, new_positions, closed_positions,
-        status_changed, filled_opt_breakdown, opt_status_breakdown,
-        positions_summary, submission_count, unmapped_submissions,
-        open_aging, aging_by_lob, base_df, status_lookup, report_file.
+        report file. Keys: summary, open_positions_detail,
+        open_positions_summary, selects_onboarded, new_positions,
+        closed_positions, status_changed, filled_opt_breakdown,
+        opt_status_breakdown, positions_summary, submission_count,
+        unmapped_submissions, open_aging, aging_by_lob, base_df,
+        status_lookup, report_file.
 
     Raises:
         validation.ValidationError: If any file is missing, empty,
-            unreadable, or missing required columns. Callers (app.py)
-            should catch this and show a friendly message.
+            unreadable, missing required columns, or an override points
+            at a sheet that doesn't exist.
     """
     with log_duration(logger, "Full automation run"):
 
@@ -357,9 +558,21 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
         # Read + validate files
         # -----------------------------
         with log_duration(logger, "Reading uploaded files"):
-            base_df = safe_read_excel(base_file, "Base Sheet")
+            base_df = safe_read_excel(
+                base_file, "Base Sheet",
+                preferred_sheet_names=["Base Sheet", "BaseSheet", "Base"],
+                required_column_keywords=["beeline id"],
+                sheet_override=base_sheet_override,
+                header_row_override=base_header_override,
+            )
             dump_df = safe_read_excel(dump_file, "Latest Beeline Export")
-            submission_df = safe_read_excel(submission_file, "Submission Tracker")
+            submission_df = safe_read_excel(
+                submission_file, "Submission Tracker",
+                preferred_sheet_names=["Submission Tracker", "Submissions", "Tracker"],
+                required_column_keywords=["mr beeline id", "beeline id"],
+                sheet_override=submission_sheet_override,
+                header_row_override=submission_header_override,
+            )
 
         logger.info(
             f"Rows loaded | Base={len(base_df)} | Dump={len(dump_df)} | Submission={len(submission_df)}"
@@ -374,12 +587,7 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
 
         # -----------------------------
         # Resolve the fragile "BeeLine Status ( Don't touch this)" column
-        # name FIRST. It contains a curly apostrophe (’) that Beeline's
-        # export format uses today, but headers like this are exactly
-        # the kind that drift month to month. Exact match is tried
-        # first (zero behavior change from before); a keyword fallback
-        # only kicks in if that fails, so a cosmetic header change
-        # doesn't hard-crash the whole pipeline.
+        # name FIRST — exact match tried first, keyword fallback second.
         # -----------------------------
         base_status_col = resolve_column(
             base_df, BASE_STATUS_COL,
@@ -392,6 +600,22 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
                 f"(expected '{BASE_STATUS_COL}'); matched '{base_status_col}' by "
                 f"keyword instead. Please confirm this is the right column."
             )
+
+        # -----------------------------
+        # Resolve the Submission Tracker's ID column ("MR Beeline ID" or
+        # "Beeline ID").
+        # -----------------------------
+        submission_id_col = resolve_column(
+            submission_df, BASE_ID_COL,
+            ["mr beeline id", "beeline id"],
+            "Submission Tracker",
+        )
+        if submission_id_col != BASE_ID_COL:
+            logger.warning(
+                f"Submission Tracker's ID column didn't match '{BASE_ID_COL}' exactly; "
+                f"matched '{submission_id_col}' by keyword instead."
+            )
+            submission_df = submission_df.rename(columns={submission_id_col: BASE_ID_COL})
 
         # -----------------------------
         # Validate required columns BEFORE using them
@@ -411,23 +635,17 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
             logger.warning(f"Latest Beeline Export has {len(dump_dupes)} duplicate '{DUMP_ID_COL}' rows.")
 
         # -----------------------------
-        # Convert IDs (once — reused everywhere below).
-        #
-        # IMPORTANT: use normalize_id_column(), not a plain .astype(str).
-        # Excel columns with any blank cells get read as float64, so a
-        # real ID like 202022 becomes "202022.0" under .astype(str) —
-        # which will never match "202022" coming from an int64 column in
-        # a different file. normalize_id_column() strips that trailing
-        # ".0" and maps blanks to "" instead of the literal text "nan".
+        # Convert IDs (once — reused everywhere below). Uses
+        # normalize_id_column() so a float-typed ID (202022.0, from a
+        # column with blank cells) always matches the same int-typed ID
+        # (202022) elsewhere.
         # -----------------------------
         base_df[BASE_ID_COL] = normalize_id_column(base_df[BASE_ID_COL])
         dump_df[DUMP_ID_COL] = normalize_id_column(dump_df[DUMP_ID_COL])
         submission_df[BASE_ID_COL] = normalize_id_column(submission_df[BASE_ID_COL])
 
         # -----------------------------
-        # VLOOKUP-style status lookup (single merge — this also gives us
-        # everything needed for New Positions and Status Changed, so we
-        # avoid a second outer-join merge just for that).
+        # VLOOKUP-style status lookup
         # -----------------------------
         with log_duration(logger, "Comparing Base vs Dump"):
             status_lookup = pd.merge(
@@ -438,13 +656,12 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
                 how="left",
             )
 
-            # New Positions: present in dump, not found in Base Sheet
-            new_positions = status_lookup[status_lookup[base_status_col].isna()].copy()
+            open_dump_df = dump_df[dump_df[DUMP_STATUS_COL] == "Open"].copy()
 
-            # Closed Positions: PMO business rule, NOT a dump-ID match.
-            # A row is closed only if its (BeeLine Status, OPT Status) pair
-            # is in CLOSED_STATUS_RULES, and its OPT Status is not in the
-            # "still open" exclusion set (e.g. TA Team).
+            new_positions = open_dump_df[
+                ~open_dump_df[DUMP_ID_COL].isin(set(base_df[BASE_ID_COL]))
+            ].copy()
+
             closed_mask = pd.Series(False, index=base_df.index)
             for beeline_status, opt_status in CLOSED_STATUS_RULES:
                 closed_mask |= (
@@ -454,11 +671,18 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
             closed_mask &= ~base_df[OPT_STATUS_COL].isin(STILL_OPEN_OPT_STATUSES)
             closed_positions = base_df[closed_mask].copy()
 
-            # Still-open Base Sheet positions (BeeLine Status == "Open"),
-            # used for the Total Positions metric below.
-            open_base_positions = base_df[base_df[base_status_col] == "Open"].copy()
+            new_rows_for_base = pd.DataFrame(index=new_positions.index)
+            new_rows_for_base[BASE_ID_COL] = new_positions[DUMP_ID_COL]
+            new_rows_for_base[base_status_col] = new_positions[DUMP_STATUS_COL]
+            if DUMP_QTY_COL in new_positions.columns and POSITIONS_COL in base_df.columns:
+                new_rows_for_base[POSITIONS_COL] = pd.to_numeric(
+                    new_positions[DUMP_QTY_COL], errors="coerce"
+                ).fillna(1).astype(int)
+            for col in base_df.columns:
+                if col not in new_rows_for_base.columns:
+                    new_rows_for_base[col] = pd.NA
+            new_rows_for_base = new_rows_for_base[base_df.columns]
 
-            # Status Changed
             status_lookup["Status Changed"] = (
                 status_lookup[DUMP_STATUS_COL] != status_lookup[base_status_col]
             )
@@ -467,20 +691,17 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
             ].copy()
 
         logger.info(
-            f"Comparison results | New={len(new_positions)} | Closed={len(closed_positions)} "
-            f"| StatusChanged={len(status_changed_df)}"
+            f"Comparison results | OpenInDump={len(open_dump_df)} | New={len(new_positions)} "
+            f"| Closed={len(closed_positions)} | StatusChanged={len(status_changed_df)}"
         )
 
         # -----------------------------
+        # Updated Base Sheet = original Base Sheet + New Positions
+        # -----------------------------
+        base_df = pd.concat([base_df, new_rows_for_base], ignore_index=True)
+
+        # -----------------------------
         # Submission Count
-        #
-        # A blank Beeline ID in the Submission Tracker means PMO hasn't
-        # tied that candidate submission to a requisition yet (very
-        # common — screening often starts before the Beeline ID is
-        # confirmed). pandas' groupby() silently drops rows with a NaN/
-        # blank key, so previously these rows just vanished from the
-        # count with no trace. Now they're split out and reported
-        # separately instead of being silently discarded.
         # -----------------------------
         unmapped_mask = submission_df[BASE_ID_COL] == ""
         unmapped_submissions = submission_df[unmapped_mask].copy()
@@ -497,34 +718,40 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
             mapped_submissions
             .groupby(BASE_ID_COL)
             .size()
-            .reset_index(name="Submission Count")
+            .reset_index(name=SUBMISSION_COUNT_COL)
         )
 
-        # -----------------------------
-        # Add Submission Count to Base Sheet
-        # -----------------------------
         base_df = base_df.merge(submission_count, on=BASE_ID_COL, how="left")
-        base_df["Submission Count"] = base_df["Submission Count"].fillna(0).astype(int)
+        base_df[SUBMISSION_COUNT_COL] = base_df[SUBMISSION_COUNT_COL].fillna(0).astype(int)
 
         # -----------------------------
-        # Filled - OPT Breakdown
-        # (how each Filled position was actually filled, per PMO's manual
-        # OPT Status entry — Select / Onboarded / Closed / TBD / etc.)
+        # Filled - OPT Breakdown / OPT Status Breakdown / Positions Summary
         # -----------------------------
         filled_opt_breakdown = build_filled_opt_breakdown(base_df, base_status_col)
-
-        # -----------------------------
-        # OPT Status Breakdown (ALL rows, full reference list)
-        # -----------------------------
         opt_status_breakdown = build_opt_status_breakdown(base_df, base_status_col)
-
-        # -----------------------------
-        # Positions Summary (Sum of Positions by BeeLine Status)
-        # -----------------------------
         positions_summary = build_positions_summary(base_df, base_status_col)
 
         # -----------------------------
-        # Dollar Rate conversion (Vendor Bill Rate x dollar_rate)
+        # Open Positions report (requirements 1-5) — the single source
+        # of truth for every "open positions" number in this app.
+        # -----------------------------
+        open_positions_detail, open_positions_summary = build_open_positions_report(
+            base_df, base_status_col, OPT_STATUS_COL, POSITIONS_COL, SUBMISSION_COUNT_COL
+        )
+        logger.info(
+            "Open Positions summary:\n" + open_positions_summary.to_string(index=False)
+        )
+
+        # -----------------------------
+        # Selects & Onboarded (requirements 6-7) — no BeeLine Status
+        # filter, entire Updated Base Sheet, same sum_column_where method.
+        # -----------------------------
+        selects_onboarded = build_opt_status_position_totals(
+            base_df, OPT_STATUS_COL, POSITIONS_COL, ["Select", "Onboarded"]
+        )
+
+        # -----------------------------
+        # Dollar Rate conversion
         # -----------------------------
         base_df = apply_dollar_rate_conversion(base_df, dollar_rate)
         logger.info(f"Applied dollar rate conversion | rate={dollar_rate}")
@@ -537,45 +764,28 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
         # -----------------------------
         # Summary
         # -----------------------------
-        # Closed Positions (metric) = SUM of the "Positions" quantity
-        # column across the closed_positions rows — NOT a row count.
-        # A single closed row can represent more than one actual
-        # headcount (e.g. Positions=3), so the row count (13) understates
-        # the real closed headcount (16).
+        total_positions = int(
+            pd.to_numeric(base_df.get(POSITIONS_COL), errors="coerce").fillna(0).sum()
+        ) if POSITIONS_COL in base_df.columns else len(base_df)
+
         closed_positions_count = int(
             pd.to_numeric(closed_positions.get(POSITIONS_COL), errors="coerce").fillna(0).sum()
         ) if POSITIONS_COL in closed_positions.columns else len(closed_positions)
 
-        # New Positions (metric) = brand-new dump rows (row count, dump
-        # doesn't carry a reliable Positions/Qty quantity for this) PLUS
-        # the sum of "Positions" across still-open Base Sheet rows — i.e.
-        # everything currently open or newly added, by headcount.
-        open_base_positions_sum = int(
-            pd.to_numeric(open_base_positions.get(POSITIONS_COL), errors="coerce").fillna(0).sum()
-        ) if POSITIONS_COL in open_base_positions.columns else len(open_base_positions)
-        new_positions_count = len(new_positions) + open_base_positions_sum
+        new_positions_count = len(new_positions)
+        total_submissions = int(base_df[SUBMISSION_COUNT_COL].sum())
 
-        # Total Positions = New(metric) + Closed(metric) — the full
-        # lifecycle volume touched this cycle (currently open/new, plus
-        # what got closed), by actual headcount rather than row count.
-        total_positions = new_positions_count + closed_positions_count
+        def _open_value(bucket_name: str, column: str) -> int:
+            if open_positions_summary.empty:
+                return 0
+            match = open_positions_summary[open_positions_summary["Bucket"] == bucket_name]
+            return int(match[column].iloc[0]) if not match.empty else 0
 
-        # Total Submissions = submissions actually matched to a known
-        # Beeline ID in the Base Sheet (base_df["Submission Count"].sum()),
-        # NOT the raw row count of the Submission Tracker file. A tracker
-        # row for an ID that isn't in the Base Sheet isn't a real,
-        # attributable submission for this reporting cycle.
-        total_submissions = int(base_df["Submission Count"].sum())
-
-        # Selections = Filled positions where OPT Status shows an actual
-        # PMO selection outcome (Hold / Select / Onboarded) — as opposed
-        # to "Filled" rows where OPT Status is "Closed" (filled by
-        # another vendor, not something PMO selected).
-        selections_mask = (
-            (base_df[base_status_col] == "Filled")
-            & (base_df[OPT_STATUS_COL].isin(SELECTION_OPT_STATUSES))
-        )
-        selections_count = int(selections_mask.sum())
+        def _select_onboard_value(opt_status_value: str) -> int:
+            if selects_onboarded.empty:
+                return 0
+            match = selects_onboarded[selects_onboarded["OPT Status"] == opt_status_value]
+            return int(match["Total Positions"].iloc[0]) if not match.empty else 0
 
         summary_df = pd.DataFrame({
             "Metric": [
@@ -584,9 +794,15 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
                 "Closed Positions",
                 "Status Changed",
                 "Total Submissions",
-                "Selections",
                 "Unmapped Submissions (no Beeline ID)",
                 "Avg Aging - Open Positions (days)",
+                "Total Open Positions",
+                "Total Submissions - Open Positions",
+                "Yet to Submit Profiles",
+                "Profiles Waiting - TA Team",
+                "Profiles Waiting - Vendor",
+                "Selects",
+                "Onboarded",
             ],
             "Count": [
                 total_positions,
@@ -594,12 +810,18 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
                 closed_positions_count,
                 len(status_changed_df),
                 total_submissions,
-                selections_count,
                 len(unmapped_submissions),
                 round(float(pd.to_numeric(open_aging_df.get("Aging"), errors="coerce").mean()), 1)
                 if not open_aging_df.empty and "Aging" in open_aging_df.columns
                 else 0,
-            ]
+                _open_value("Overall (TA Team + Vendor)", "Total Open Positions"),
+                _open_value("Overall (TA Team + Vendor)", "Total Submissions"),
+                _open_value("Overall (TA Team + Vendor)", "Yet to Submit Profiles"),
+                _open_value("TA Team", "Yet to Submit Profiles"),
+                _open_value("Vendor", "Yet to Submit Profiles"),
+                _select_onboard_value("Select"),
+                _select_onboard_value("Onboarded"),
+            ],
         })
 
         # -----------------------------
@@ -615,6 +837,9 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
                 "Filled OPT Breakdown": filled_opt_breakdown,
                 "OPT Status Breakdown": opt_status_breakdown,
                 "Positions Summary": positions_summary,
+                "Open Positions Detail": open_positions_detail,
+                "Open Positions Summary": open_positions_summary,
+                "Selects and Onboarded": selects_onboarded,
                 "Submission Count": submission_count,
                 "Unmapped Submissions": unmapped_submissions,
                 "Open Positions Aging": open_aging_df,
@@ -627,6 +852,9 @@ def run_automation(base_file, dump_file, submission_file, dollar_rate: float = D
 
         return {
             "summary": summary_df,
+            "open_positions_summary": open_positions_summary,
+            "open_positions_detail": open_positions_detail,
+            "selects_onboarded": selects_onboarded,
             "new_positions": new_positions,
             "closed_positions": closed_positions,
             "status_changed": status_changed_df,

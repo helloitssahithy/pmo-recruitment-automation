@@ -157,20 +157,56 @@ def validate_uploaded_file(uploaded_file, file_label: str) -> None:
         raise ValidationError(f"'{file_label}' was not uploaded. Please upload it before continuing.")
 
 
-def safe_read_excel(uploaded_file, file_label: str) -> pd.DataFrame:
+def safe_read_excel(uploaded_file, file_label: str, preferred_sheet_names: list[str] | None = None,
+                     required_column_keywords: list[str] | None = None,
+                     sheet_override: str | None = None,
+                     header_row_override: int | None = None) -> pd.DataFrame:
     """Read an uploaded Excel file with friendly error handling.
 
-    Handles: missing file, corrupt/unreadable file, empty file.
+    Handles: missing file, corrupt/unreadable file, empty file, and
+    multi-sheet workbooks (a real problem in practice — PMO master
+    workbooks often have 20-30+ sheets like "Revenue", "Summary",
+    "Detail1", etc., and the actual data sheet isn't always first, isn't
+    always named consistently, and doesn't always have its headers in
+    row 1 — some exports have a title/banner row above the real header).
+
+    Resolution order (first one that succeeds wins):
+        1. sheet_override / header_row_override, if given — a manual
+           escape hatch. Whatever the person typed is used exactly,
+           no detection at all. Use this when a file is so unusual
+           that automatic detection can't be expected to get it right.
+        2. preferred_sheet_names — exact (case-insensitive) sheet name
+           match, e.g. "Base Sheet". Fast path, matches today's export
+           format with zero guessing.
+        3. required_column_keywords — scans every sheet, several rows
+           deep, for one that actually contains a matching column (via
+           utils.locate_header). This is what survives a sheet being
+           renamed, reordered, or gaining a banner row above the header,
+           without needing any code change when Beeline's export format
+           shifts.
+        4. If none of the above are given/found and there's only one
+           sheet, that sheet is used — same as always.
 
     Args:
         uploaded_file: The Streamlit UploadedFile object.
         file_label: Human-readable name of the file, used in error text.
+        preferred_sheet_names: Candidate sheet names to look for, in
+            priority order, e.g. ["Base Sheet", "BaseSheet"].
+        required_column_keywords: Fallback used if no preferred_sheet_names
+            candidate matches, e.g. ["mr beeline id", "beeline id"].
+        sheet_override: Force this exact sheet name, skipping detection.
+        header_row_override: Force this exact 0-indexed header row,
+            skipping detection (e.g. 2 means the 3rd row is the header).
 
     Returns:
         The parsed dataframe.
 
     Raises:
-        ValidationError: If the file is missing, unreadable, or empty.
+        ValidationError: If the file is missing, unreadable, empty, an
+            override points at a sheet that doesn't exist, or (when
+            preferred_sheet_names is given) has multiple sheets but none
+            of them match any candidate name AND no sheet's columns
+            match required_column_keywords either.
     """
     validate_uploaded_file(uploaded_file, file_label)
 
@@ -178,11 +214,72 @@ def safe_read_excel(uploaded_file, file_label: str) -> pd.DataFrame:
         uploaded_file.seek(0)
 
     try:
-        df = pd.read_excel(uploaded_file)
+        excel_file = pd.ExcelFile(uploaded_file)
     except Exception as exc:  # noqa: BLE001 - we deliberately want to catch everything here
         raise ValidationError(
             f"'{file_label}' could not be read as an Excel file. "
             f"Please confirm it is a valid .xlsx file and not corrupted.\n\nDetails: {exc}"
+        ) from exc
+
+    sheet_names = excel_file.sheet_names
+    chosen_sheet = sheet_names[0]  # default: same behavior as before
+    header_row = 0
+
+    if sheet_override:
+        lowered = {name.strip().lower(): name for name in sheet_names}
+        match = lowered.get(sheet_override.strip().lower())
+        if match is None:
+            raise ValidationError(
+                f"'{file_label}' — manual sheet override '{sheet_override}' doesn't match any "
+                f"sheet in this file.\n\nSheets found: {sheet_names}"
+            )
+        chosen_sheet = match
+        header_row = header_row_override if header_row_override is not None else 0
+
+    elif preferred_sheet_names and len(sheet_names) > 1:
+        lowered = {name.strip().lower(): name for name in sheet_names}
+        match = None
+        for candidate in preferred_sheet_names:
+            match = lowered.get(candidate.strip().lower())
+            if match:
+                break
+
+        if match is None and required_column_keywords:
+            from utils import locate_header
+            found = locate_header(excel_file, required_column_keywords)
+            if found is not None:
+                match, header_row = found
+
+        if match is None:
+            raise ValidationError(
+                f"'{file_label}' is a workbook with {len(sheet_names)} sheets, and none of "
+                f"them are named any of {preferred_sheet_names} (case-insensitive), and no "
+                f"sheet's columns matched {required_column_keywords or '(no fallback given)'} either.\n\n"
+                f"Sheets found in this file: {sheet_names}\n\n"
+                f"This usually means the wrong workbook was uploaded, the data sheet's required "
+                f"column has a completely different name than expected, or its header row is "
+                f"more than 15 rows down. Use the manual sheet/header override to fix this without "
+                f"needing a code change."
+            )
+        chosen_sheet = match
+
+    # Header-row detection: even when the sheet itself was found (by name
+    # match, or because it's the only sheet in the file), the real header
+    # might still not be row 0 — e.g. a title/banner row above it. Scan
+    # THIS sheet specifically for the matching row; if nothing matches,
+    # row 0 stays the default (same behavior as before this feature existed).
+    if required_column_keywords and header_row == 0:
+        from utils import find_header_row
+        detected_row = find_header_row(excel_file, chosen_sheet, required_column_keywords)
+        if detected_row is not None:
+            header_row = detected_row
+
+    try:
+        df = pd.read_excel(excel_file, sheet_name=chosen_sheet, header=header_row)
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError(
+            f"'{file_label}' — could not read sheet '{chosen_sheet}'. "
+            f"Please confirm it is a valid data sheet.\n\nDetails: {exc}"
         ) from exc
 
     validate_file_not_empty(df, file_label)

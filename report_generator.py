@@ -17,7 +17,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-# ---- Styling constants -----------------------------------------------
+#  Styling constants
 HEADER_FILL = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
 HEADER_FONT = Font(color="FFFFFF", bold=True, size=11)
 ALT_ROW_FILL = PatternFill(start_color="F2F6FB", end_color="F2F6FB", fill_type="solid")
@@ -37,14 +37,14 @@ def _style_sheet(ws: Worksheet) -> None:
     if ws.max_row == 0 or ws.max_column == 0:
         return
 
-    # --- Header row ---
+    #  Header row 
     for cell in ws[1]:
         cell.fill = HEADER_FILL
         cell.font = HEADER_FONT
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = CELL_BORDER
 
-    # --- Body rows: borders + alternating fill + wrap ---
+    # Body rows: borders + alternating fill + wrap 
     for row_idx, row in enumerate(ws.iter_rows(min_row=2), start=2):
         fill = ALT_ROW_FILL if row_idx % 2 == 0 else None
         for cell in row:
@@ -53,10 +53,10 @@ def _style_sheet(ws: Worksheet) -> None:
             if fill:
                 cell.fill = fill
 
-    # --- Freeze header row ---
+    #  Freeze header row 
     ws.freeze_panes = "A2"
 
-    # --- Auto-fit column widths (approximate, based on max content length) ---
+    #  Auto-fit column widths (approximate, based on max content length) ---
     for col_idx in range(1, ws.max_column + 1):
         letter = get_column_letter(col_idx)
         longest = 0

@@ -1,6 +1,18 @@
+# Virtual environment
 venv/
+
+# Python cache
 __pycache__/
 *.pyc
+
+# Logs
 automation.log
+
+# Generated reports / Excel files
 Final_Report.xlsx
 *.xlsx
+
+# Secrets
+secrets.TOML
+.streamlit/secrets.toml
+.streamlit/secrets.toml.txt

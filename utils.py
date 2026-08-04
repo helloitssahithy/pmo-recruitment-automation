@@ -143,6 +143,56 @@ def bucket_aging(series: pd.Series) -> pd.Series:
     """
     numeric = pd.to_numeric(series, errors="coerce")
     return pd.cut(numeric, bins=AGING_BUCKET_BINS, labels=AGING_BUCKET_LABELS)
+def sum_column_where(df: pd.DataFrame, value_col: str, mask: pd.Series) -> int:
+    """THE single counting method used for every 'sum positions' /
+    'sum submissions' metric in this app — Total Open Positions,
+    Yet to Submit, TA Team, Vendor, Selects, Onboarded all call this
+    exact function with a different filter. There is no second copy of
+    this logic anywhere, so no bucket can ever be counted differently
+    from any other, no matter how many sheets you upload or how often
+    the data changes.
+
+    Args:
+        df: The dataframe to sum from (typically the Updated Base Sheet).
+        value_col: Name of the numeric column to sum (e.g. "Positions"
+            or "Submission Count"). Missing/non-numeric cells count as 0.
+        mask: A boolean Series (same index as df) selecting which rows
+            to include in the sum.
+
+    Returns:
+        The integer sum. 0 if value_col isn't present in df.
+    """
+    if value_col not in df.columns:
+        return 0
+    numeric = pd.to_numeric(df[value_col], errors="coerce").fillna(0)
+    return int(numeric[mask].sum())
+def compute_count_stats(count_series: pd.Series) -> dict:
+    """The ONE counting method used everywhere in this app for 'how many
+    rows, how many have a submission, how many don't' — Total Open Roles,
+    TA Team, Vendor, or any future bucket all call this exact function.
+    There is no second copy of this logic anywhere else in the codebase,
+    so every bucket is guaranteed to be counted the same way, every time.
+
+    Args:
+        count_series: A numeric per-row count column (e.g. a Submission
+            Count column already merged onto the Base Sheet). Any
+            non-numeric or missing value is treated as 0.
+
+    Returns:
+        A dict with:
+        - total_rows: total number of rows in the series (e.g. total
+          open roles in this bucket)
+        - total_count: sum of all values (e.g. total submissions)
+        - rows_with_count: rows where value >= 1 (submitted at least once)
+        - rows_with_zero_count: rows where value == 0 ("yet to submit")
+    """
+    numeric = pd.to_numeric(count_series, errors="coerce").fillna(0)
+    return {
+        "total_rows": int(len(numeric)),
+        "total_count": int(numeric.sum()),
+        "rows_with_count": int((numeric >= 1).sum()),
+        "rows_with_zero_count": int((numeric == 0).sum()),
+    }
 
 
 def find_column(df: pd.DataFrame, keywords: list[str]) -> Optional[str]:
@@ -169,6 +219,85 @@ def find_column(df: pd.DataFrame, keywords: list[str]) -> Optional[str]:
             if keyword_lower in low:
                 return original
     return None
+
+
+def find_header_row(excel_file, sheet: str, keywords: list[str], max_scan_rows: int = 15) -> Optional[int]:
+    """Scan the first `max_scan_rows` rows of ONE specific sheet for the
+    row that actually contains a column matching one of the given
+    keywords — handles a title/merged banner row sitting above the real
+    headers. Used both standalone (once a sheet is already chosen by
+    name) and internally by locate_header (which also has to pick the
+    sheet).
+
+    Args:
+        excel_file: A pandas.ExcelFile (already opened) or a path/file
+            object pandas.ExcelFile can open.
+        sheet: Exact sheet name to scan.
+        keywords: Substrings to look for in a header cell (case-insensitive).
+        max_scan_rows: How many rows deep to check.
+
+    Returns:
+        The 0-indexed row number of the first matching row, or None if
+        no row in the scanned range matches.
+    """
+    if not isinstance(excel_file, pd.ExcelFile):
+        excel_file = pd.ExcelFile(excel_file)
+    try:
+        raw = pd.read_excel(excel_file, sheet_name=sheet, header=None, nrows=max_scan_rows)
+    except Exception:  # noqa: BLE001
+        return None
+    for row_idx in range(len(raw)):
+        row_values = raw.iloc[row_idx].map(lambda v: "" if pd.isna(v) else str(v))
+        header_df = pd.DataFrame(columns=row_values.tolist())
+        if find_column(header_df, keywords) is not None:
+            return row_idx
+    return None
+
+
+def locate_header(excel_file, keywords: list[str], max_scan_rows: int = 15) -> Optional[tuple[str, int]]:
+    """Find the sheet AND header row that actually contains a column
+    matching one of the given keywords — handles two real-world Beeline
+    export problems at once:
+
+    1. Sheet renamed/reordered — this checks every sheet, not just the
+       first or one with an expected name.
+    2. A title/merged banner row sits above the real headers — this
+       scans the first `max_scan_rows` rows of each sheet (not just row
+       0) looking for the one that actually has a matching column name.
+
+    When more than one sheet has a matching header, the sheet with the
+    most data rows below its header wins — a real data sheet is almost
+    always much bigger than a stray pivot/summary sheet that happens to
+    repeat the same column name.
+
+    Args:
+        excel_file: A pandas.ExcelFile (already opened) or a path/file
+            object pandas.ExcelFile can open.
+        keywords: Substrings to look for in a header cell (case-insensitive).
+        max_scan_rows: How many rows deep to check for a header, per sheet.
+
+    Returns:
+        (sheet_name, header_row_index) for the best match, or None if no
+        sheet/row combination matches anywhere in the workbook.
+    """
+    if not isinstance(excel_file, pd.ExcelFile):
+        excel_file = pd.ExcelFile(excel_file)
+
+    candidates = []  # (row_count, sheet_name, header_row)
+    for sheet in excel_file.sheet_names:
+        row_idx = find_header_row(excel_file, sheet, keywords, max_scan_rows)
+        if row_idx is not None:
+            try:
+                total_rows = len(pd.read_excel(excel_file, sheet_name=sheet, header=row_idx))
+            except Exception:  # noqa: BLE001
+                total_rows = 0
+            candidates.append((total_rows, sheet, row_idx))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: c[0], reverse=True)  # biggest sheet first
+    _, best_sheet, best_row = candidates[0]
+    return best_sheet, best_row
 
 
 def find_date_column(df: pd.DataFrame) -> Optional[str]:

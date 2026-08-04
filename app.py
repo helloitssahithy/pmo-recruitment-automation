@@ -4,9 +4,10 @@ app.py
 Streamlit UI for the PMO Recruitment Automation tool.
 
 Handles: file upload, validation errors, running the automation pipeline,
-filters, KPI cards, charts, and report download. All heavy lifting lives
-in main.py / report_generator.py / charts.py / utils.py / validation.py —
-this file is presentation only.
+filters, KPI cards, charts, the Open Positions tab, the PMO Agent tab,
+and report download. All heavy lifting lives in main.py /
+report_generator.py / charts.py / utils.py / validation.py /
+agent_core.py — this file is presentation only.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ import time
 import pandas as pd
 import streamlit as st
 
+import agent_core
+import llm_chatbot
 from charts import (
     render_aging_by_lob,
     render_aging_chart,
@@ -30,7 +33,7 @@ from main import BASE_STATUS_COL, DEFAULT_DOLLAR_RATE, DUMP_STATUS_COL, run_auto
 from utils import find_column, find_date_column, setup_logger
 from validation import ValidationError
 
-APP_VERSION = "v2.3.0"
+APP_VERSION = "v2.4.0"
 logger = setup_logger()
 
 # ---------------- Page Configuration ----------------
@@ -47,7 +50,8 @@ st.sidebar.title("📋 Navigation")
 
 page = st.sidebar.radio(
     "Go To",
-    ["🏠 Dashboard", "📊 Analytics", "📄 Reports", "⚙ Settings"],
+    ["🏠 Dashboard", "📌 Open Positions", "🤖 PMO Agent", "💬 Ask My Report",
+     "📊 Analytics", "📄 Reports", "⚙ Settings"],
 )
 
 st.sidebar.markdown("---")
@@ -69,14 +73,6 @@ def _apply_filters(df: pd.DataFrame, date_col, lob_col, status_col,
                     year, month, lob, status) -> pd.DataFrame:
     """Apply the sidebar/dashboard filters to a dataframe, skipping any
     filter whose source column doesn't exist in this particular dataframe.
-
-    Args:
-        df: Dataframe to filter.
-        date_col, lob_col, status_col: Detected column names (or None).
-        year, month, lob, status: Selected filter values ("All" = no filter).
-
-    Returns:
-        The filtered dataframe (never raises — missing columns are skipped).
     """
     filtered = df.copy()
 
@@ -143,21 +139,25 @@ if page == "🏠 Dashboard":
                 st.warning("Could not preview this file — it may not be a valid Excel file.")
             base_file.seek(0)
 
-    st.markdown("---")
-    st.subheader("💱 Comparison Filters")
-    rate_col, _ = st.columns([1, 3])
-    with rate_col:
-        dollar_rate = st.number_input(
-            "Dollar Rate",
-            min_value=0.0,
-            value=DEFAULT_DOLLAR_RATE,
-            step=1.0,
-            format="%.2f",
-            help="Vendor Bill Rate in the Updated Base Sheet is multiplied by this rate "
-                 "to produce a 'Vendor Bill Rate (Converted)' column. Recalculated every "
-                 "time you generate a report, so if new positions are added later, the "
-                 "same conversion is applied to them too.",
+    with st.expander("⚙️ Advanced — manually pick sheet / header row (only if auto-detect fails)"):
+        st.caption(
+            "Leave these blank to let the app auto-detect. Only fill these in if you got an "
+            "error saying the required column couldn't be found — type the exact sheet name and "
+            "which row (0 = first row) actually has the column headers."
         )
+        ov_col1, ov_col2 = st.columns(2)
+        with ov_col1:
+            st.markdown("**Base Sheet**")
+            base_sheet_override = st.text_input("Exact sheet name", key="base_sheet_ov", value="")
+            base_header_override = st.number_input(
+                "Header row (0 = first row)", min_value=0, max_value=50, value=0, key="base_header_ov"
+            )
+        with ov_col2:
+            st.markdown("**Submission Tracker**")
+            sub_sheet_override = st.text_input("Exact sheet name", key="sub_sheet_ov", value="")
+            sub_header_override = st.number_input(
+                "Header row (0 = first row)", min_value=0, max_value=50, value=0, key="sub_header_ov"
+            )
 
     st.markdown("---")
 
@@ -175,7 +175,13 @@ if page == "🏠 Dashboard":
                 time.sleep(0.15)
 
                 progress.progress(65, text="Comparing Base vs Beeline Dump...")
-                result = run_automation(base_file, dump_file, submission_file, dollar_rate=dollar_rate)
+                result = run_automation(
+                    base_file, dump_file, submission_file, DEFAULT_DOLLAR_RATE,
+                    base_sheet_override=base_sheet_override or None,
+                    base_header_override=int(base_header_override) if base_sheet_override else None,
+                    submission_sheet_override=sub_sheet_override or None,
+                    submission_header_override=int(sub_header_override) if sub_sheet_override else None,
+                )
 
                 progress.progress(90, text="Formatting Final_Report.xlsx...")
                 time.sleep(0.15)
@@ -183,12 +189,15 @@ if page == "🏠 Dashboard":
                 progress.progress(100, text="Done!")
 
                 for key in (
-                    "summary", "new_positions", "closed_positions", "status_changed",
+                    "summary", "open_positions_summary", "open_positions_detail", "selects_onboarded",
+                    "new_positions", "closed_positions", "status_changed",
                     "filled_opt_breakdown", "opt_status_breakdown", "positions_summary",
                     "submission_count", "unmapped_submissions",
                     "open_aging", "aging_by_lob", "base_df", "status_lookup", "report_file",
                 ):
                     st.session_state[key] = result[key]
+                st.session_state.pop("agent_findings", None)
+                st.session_state.pop("agent_briefing", None)
 
                 st.balloons()
                 st.success("✅ Final Report Generated Successfully!")
@@ -236,15 +245,7 @@ if page == "🏠 Dashboard":
             if date_col:
                 parsed_years = pd.to_datetime(base_df[date_col], errors="coerce").dt.year.dropna().unique()
                 years += sorted({int(y) for y in parsed_years}, reverse=True)
-            year = st.selectbox("Comparison Year", years, disabled=(date_col is None))
-            filter_by_year = st.checkbox(
-                "Filter comparison rows by Date year",
-                value=True,
-                disabled=(date_col is None),
-                help="Uncheck to ignore the Comparison Year above and show all years.",
-            )
-            if not filter_by_year:
-                year = "All"
+            year = st.selectbox("Year", years, disabled=(date_col is None))
         with f2:
             months = ["All"] + list(range(1, 13))
             month = st.selectbox("Month", months, disabled=(date_col is None),
@@ -270,13 +271,6 @@ if page == "🏠 Dashboard":
 
         # -----------------------------
         # Aging setup
-        #
-        # Resolve the BeeLine Status column in base_df (exact match first,
-        # keyword fallback second — same tolerant approach main.py uses
-        # for this same fragile, apostrophe-containing header) so we can
-        # scope aging to Open positions only. Aging isn't meaningful for
-        # Filled/Cancelled rows, so mixing them in would understate how
-        # stale the genuinely open pipeline is.
         # -----------------------------
         aging_col = find_column(base_df, ["aging"])
         base_status_col_for_aging = (
@@ -294,14 +288,8 @@ if page == "🏠 Dashboard":
                 avg_aging_days = float(aging_values.mean())
 
         # -----------------------------
-        # KPI Cards
-        #
-        # All five headline numbers are read straight from summary_df —
-        # the exact same dataframe written to the "Summary" sheet of
-        # Final_Report.xlsx — so the Dashboard and the downloaded report
-        # can never disagree. Avg Aging is computed live from currently
-        # Open positions (also mirrored in summary_df as a reference row,
-        # but shown here as a live-filter-independent card).
+        # KPI Cards — all pulled straight from summary_df, guaranteed to
+        # match the report's Summary sheet and the Open Positions tab.
         # -----------------------------
         st.markdown("---")
         st.subheader("📊 Dashboard Summary")
@@ -311,13 +299,12 @@ if page == "🏠 Dashboard":
             closed_positions=int(metrics.get("Closed Positions", 0)),
             status_changed=int(metrics.get("Status Changed", 0)),
             total_submissions=int(metrics.get("Total Submissions", 0)),
-            selections=int(metrics.get("Selections", 0)),
+            selections=int(metrics.get("Selects", 0)) + int(metrics.get("Onboarded", 0)),
             avg_aging_days=avg_aging_days,
         )
         st.caption(
-            "ℹ️ Total/New/Closed/Status Changed/Total Submissions/Selections always match "
-            "the 'Summary' sheet in the downloaded report exactly. Avg Aging reflects "
-            "currently Open positions and isn't affected by the filters above."
+            "ℹ️ These numbers always match the 'Summary' sheet in the downloaded report "
+            "and the 📌 Open Positions tab exactly — one method used everywhere."
         )
 
         # -----------------------------
@@ -344,9 +331,6 @@ if page == "🏠 Dashboard":
 
         render_positions_by_month(filtered_base, date_col)
 
-        # -----------------------------
-        # Aging — Open Positions
-        # -----------------------------
         st.markdown("---")
         st.subheader("⏳ Aging — Open Positions")
         if aging_col:
@@ -362,32 +346,10 @@ if page == "🏠 Dashboard":
         else:
             st.info("No 'Aging' column detected in Base Sheet — aging charts unavailable.")
 
-        # -----------------------------
-        # Filled Positions — OPT Status breakdown
-        # (e.g. how many were "Select", "Onboarded", "TA Team", etc.,
-        # only counted among positions where BeeLine Status == Filled)
-        # -----------------------------
         st.markdown("---")
         st.subheader("✅ Filled Positions — How They Were Filled")
         render_filled_opt_breakdown(st.session_state["filled_opt_breakdown"])
 
-        # -----------------------------
-        # OPT Status Breakdown (full reference table, all rows)
-        # -----------------------------
-        st.markdown("---")
-        st.subheader("📋 OPT Status Breakdown (All Positions)")
-        st.dataframe(st.session_state["opt_status_breakdown"], use_container_width=True, hide_index=True)
-
-        # -----------------------------
-        # Positions Summary (Sum of Positions by BeeLine Status)
-        # -----------------------------
-        st.markdown("---")
-        st.subheader("🧮 Positions Summary (Sum of Positions by Status)")
-        st.dataframe(st.session_state["positions_summary"], use_container_width=True, hide_index=True)
-
-        # -----------------------------
-        # Download
-        # -----------------------------
         st.markdown("---")
         st.subheader("⬇️ Download")
         render_download_stats(report_file)
@@ -403,6 +365,166 @@ if page == "🏠 Dashboard":
             "Note: filters above affect what you see on this dashboard only. "
             "The downloaded report always contains the full, unfiltered dataset."
         )
+
+# ==========================================================
+# OPEN POSITIONS (dedicated tab)
+# ==========================================================
+
+elif page == "📌 Open Positions":
+    st.title("📌 Open Positions")
+    st.caption(
+        "Scope: BeeLine Status = Open AND OPT Status in (TA Team, Vendor). "
+        "Every number below is a SUM of the Positions/Submission Count column — "
+        "the same method, every time, no matter what data is uploaded."
+    )
+
+    if "summary" not in st.session_state:
+        st.info("Generate a report on the Dashboard tab first.")
+    else:
+        summary = st.session_state["summary"]
+        metrics = dict(zip(summary["Metric"], summary["Count"]))
+        open_positions_summary = st.session_state["open_positions_summary"]
+        open_positions_detail = st.session_state["open_positions_detail"]
+        selects_onboarded = st.session_state["selects_onboarded"]
+
+        st.markdown("### 🔢 Headline Numbers")
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            st.metric("Total Open Positions", int(metrics.get("Total Open Positions", 0)))
+        with m2:
+            st.metric("Total Submissions", int(metrics.get("Total Submissions - Open Positions", 0)))
+        with m3:
+            st.metric("Yet to Submit Profiles", int(metrics.get("Yet to Submit Profiles", 0)))
+
+        m4, m5 = st.columns(2)
+        with m4:
+            st.metric("Profiles Waiting — TA Team", int(metrics.get("Profiles Waiting - TA Team", 0)))
+        with m5:
+            st.metric("Profiles Waiting — Vendor", int(metrics.get("Profiles Waiting - Vendor", 0)))
+
+        m6, m7 = st.columns(2)
+        with m6:
+            st.metric("Selects", int(metrics.get("Selects", 0)))
+        with m7:
+            st.metric("Onboarded", int(metrics.get("Onboarded", 0)))
+
+        st.markdown("---")
+        st.markdown("### 📋 Breakdown by Bucket (Overall / TA Team / Vendor)")
+        st.dataframe(open_positions_summary, use_container_width=True, hide_index=True)
+
+        st.markdown("---")
+        st.markdown("### 🔍 Row-Level Detail — for manual verification")
+        st.caption(
+            "Every row here is BeeLine Status = Open AND OPT Status in (TA Team, Vendor). "
+            "Add up the Positions column yourself and it will match the numbers above exactly."
+        )
+        st.dataframe(open_positions_detail, use_container_width=True, hide_index=True)
+
+        st.markdown("---")
+        st.markdown("### 🎯 Selects & Onboarded (entire Base Sheet, no status filter)")
+        st.dataframe(selects_onboarded, use_container_width=True, hide_index=True)
+
+# ==========================================================
+# PMO AGENT
+# ==========================================================
+
+elif page == "🤖 PMO Agent":
+    st.title("🤖 PMO Monitoring Agent")
+    st.caption(
+        "Scans your last generated report, decides what needs attention, and drafts "
+        "a plain-English briefing — fully automatic, no extra input needed."
+    )
+
+    if "summary" not in st.session_state:
+        st.info("Generate a report on the Dashboard tab first — the agent analyzes that report's results.")
+    else:
+        if st.button("🔍 Run Agent Analysis", use_container_width=True, type="primary"):
+            agent_input = {
+                "summary": st.session_state["summary"],
+                "open_roles_detail": st.session_state["open_positions_detail"],
+                "open_aging": st.session_state["open_aging"],
+                "role_submission_summary": st.session_state["open_positions_summary"],
+                "aging_by_lob": st.session_state["aging_by_lob"],
+            }
+            findings = agent_core.analyze(agent_input)
+            trace = agent_core.reasoning_trace(agent_input, findings)
+
+            with st.status("🤖 Agent is analyzing your pipeline...", expanded=True) as status:
+                for step in trace:
+                    st.write(step)
+                    time.sleep(0.4)
+                status.update(label="✅ Analysis complete", state="complete")
+
+            st.session_state["agent_findings"] = findings
+            st.session_state["agent_briefing"] = agent_core.generate_briefing(agent_input, findings)
+
+        if "agent_findings" in st.session_state:
+            findings = st.session_state["agent_findings"]
+            briefing = st.session_state["agent_briefing"]
+
+            st.markdown("---")
+            st.subheader("📋 Executive Briefing")
+            st.markdown(briefing)
+            st.download_button(
+                "⬇️ Download Briefing (.txt)",
+                data=briefing.replace("**", ""),
+                file_name="PMO_Agent_Briefing.txt",
+                mime="text/plain",
+            )
+
+            st.markdown("---")
+            st.subheader(f"🔎 Findings ({len(findings)})")
+            if not findings:
+                st.success("No issues found — pipeline looks healthy.")
+            for f in findings:
+                icon = agent_core.SEVERITY_ICON[f.severity]
+                box = {"CRITICAL": st.error, "WARNING": st.warning, "INFO": st.info}[f.severity]
+                with box(f"{icon} **{f.title}**"):
+                    st.write(f.detail)
+                    st.caption(f"💡 Recommendation: {f.recommendation}")
+                    if not f.data.empty:
+                        st.dataframe(f.data, use_container_width=True, hide_index=True)
+
+# ==========================================================
+# ASK MY REPORT (LLM chatbot)
+# ==========================================================
+
+elif page == "💬 Ask My Report":
+    st.title("💬 Ask My Report")
+    st.caption(
+        "Ask questions in plain English about your last generated report. "
+        "Answers are grounded only in numbers already computed on the Dashboard tab — "
+        "the AI never sees raw files and never invents a figure."
+    )
+
+    if "summary" not in st.session_state:
+        st.info("Generate a report on the Dashboard tab first, then come back and ask away.")
+    else:
+        report_data = {
+            "summary": st.session_state["summary"],
+            "open_positions_summary": st.session_state["open_positions_summary"],
+            "selects_onboarded": st.session_state["selects_onboarded"],
+            "aging_by_lob": st.session_state["aging_by_lob"],
+            "open_aging": st.session_state["open_aging"],
+        }
+
+        if "chat_history" not in st.session_state:
+            st.session_state["chat_history"] = []
+
+        for role, msg in st.session_state["chat_history"]:
+            st.chat_message(role).write(msg)
+
+        if question := st.chat_input("e.g. Which LOB has the highest aging?"):
+            st.chat_message("user").write(question)
+            with st.spinner("Thinking..."):
+                answer = llm_chatbot.answer_question(question, report_data)
+            st.chat_message("assistant").write(answer)
+            st.session_state["chat_history"].append(("user", question))
+            st.session_state["chat_history"].append(("assistant", answer))
+
+        if st.session_state["chat_history"] and st.button("🗑️ Clear chat"):
+            st.session_state["chat_history"] = []
+            st.rerun()
 
 # ==========================================================
 # ANALYTICS
@@ -425,6 +547,9 @@ elif page == "📄 Reports":
         st.write("Preview of report sheets:")
         for label, key in [
             ("Summary", "summary"),
+            ("Open Positions Summary", "open_positions_summary"),
+            ("Open Positions Detail", "open_positions_detail"),
+            ("Selects & Onboarded", "selects_onboarded"),
             ("New Positions", "new_positions"),
             ("Closed Positions", "closed_positions"),
             ("Status Changed", "status_changed"),
